@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# phone — USB file transfer between Android phone and Mac, via adb.
+# No WiFi, no Bluetooth, no cloud. Just the cable.
+set -euo pipefail
+
+SDCARD="/sdcard"
+DEFAULT_PUSH_DIR="$SDCARD/Download"
+
+red()   { printf '\033[31m%s\033[0m\n' "$*"; }
+green() { printf '\033[32m%s\033[0m\n' "$*"; }
+dim()   { printf '\033[2m%s\033[0m\n' "$*"; }
+
+die() { red "error: $*" >&2; exit 1; }
+
+require_device() {
+  local state
+  state=$(adb devices | awk 'NR>1 && NF {print $2; exit}')
+  case "$state" in
+    device) return 0 ;;
+    unauthorized)
+      die "phone is connected but unauthorized — unlock it and tap 'Allow' on the USB-debugging prompt" ;;
+    *)
+      die "no phone detected. Check: cable plugged in, USB debugging enabled, and the phone is unlocked. Run 'phone setup' for instructions." ;;
+  esac
+}
+
+# Resolve a phone-side path: relative paths are rooted at /sdcard
+remote_path() {
+  local p="${1:-}"
+  [[ -z "$p" ]] && { echo "$SDCARD"; return; }
+  [[ "$p" = /* ]] && { echo "$p"; return; }
+  echo "$SDCARD/$p"
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+
+  status|devices)
+    adb devices -l
+    if adb get-state 2>/dev/null | grep -q device; then
+      model=$(adb shell getprop ro.product.model | tr -d '\r')
+      green "connected: $model"
+    fi
+    ;;
+
+  ls)
+    require_device
+    dir=$(remote_path "${1:-}")
+    adb shell ls -lh "\"$dir\""
+    ;;
+
+  ls-r)  # recursive listing
+    require_device
+    dir=$(remote_path "${1:-}")
+    adb shell ls -Rlh "\"$dir\""
+    ;;
+
+  find)
+    require_device
+    [[ $# -lt 1 ]] && die "usage: phone find <name-pattern> [start-dir]"
+    pattern="$1"
+    dir=$(remote_path "${2:-}")
+    # trailing slash: /sdcard is a symlink and find won't follow it otherwise
+    adb shell "find \"$dir/\" -iname \"*$pattern*\" 2>/dev/null" || true
+    ;;
+
+  pull)
+    require_device
+    [[ $# -lt 1 ]] && die "usage: phone pull <phone-path> [mac-dest]"
+    src=$(remote_path "$1")
+    dest="${2:-.}"
+    adb pull -a "$src" "$dest"
+    green "pulled $src -> $dest"
+    ;;
+
+  push)
+    require_device
+    [[ $# -lt 1 ]] && die "usage: phone push <mac-file> [phone-dest]"
+    src="$1"
+    [[ -e "$src" ]] || die "no such file: $src"
+    dest=$(remote_path "${2:-$DEFAULT_PUSH_DIR}")
+    adb push "$src" "$dest"
+    # Make the file appear immediately in Gallery/Files apps
+    name=$(basename "$src")
+    adb shell "am broadcast -a anphone.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://$dest/$name\"" >/dev/null 2>&1 || true
+    green "pushed $src -> $dest"
+    ;;
+
+  photos)
+    require_device
+    n="${1:-10}"
+    dest="${2:-$HOME/Downloads/phone-photos}"
+    mkdir -p "$dest"
+    dim "fetching $n most recent camera files..."
+    adb shell "ls -t $SDCARD/DCIM/Camera/ 2>/dev/null | head -n $n" | tr -d '\r' | while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      adb pull -a "$SDCARD/DCIM/Camera/$f" "$dest/" >/dev/null
+      echo "  $f"
+    done
+    green "saved to $dest"
+    ;;
+
+  screenshots)
+    require_device
+    n="${1:-10}"
+    dest="${2:-$HOME/Downloads/phone-screenshots}"
+    mkdir -p "$dest"
+    dim "fetching $n most recent screenshots..."
+    adb shell "ls -t $SDCARD/DCIM/Screenshots/ 2>/dev/null | head -n $n" | tr -d '\r' | while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      adb pull -a "$SDCARD/DCIM/Screenshots/$f" "$dest/" >/dev/null
+      echo "  $f"
+    done
+    green "saved to $dest"
+    ;;
+
+  space)
+    require_device
+    adb shell df -h "$SDCARD"
+    ;;
+
+  setup)
+    cat <<'EOF'
+One-time Android phone setup:
+
+  1. Settings -> About phone -> Software information
+  2. Tap "Build number" 7 times  (unlocks Developer options)
+  3. Settings -> Developer options -> turn ON "USB debugging"
+  4. Plug the phone into the Mac with a USB-C cable
+  5. Unlock the phone; a prompt appears:
+       "Allow USB debugging?"  -> check "Always allow" -> tap Allow
+
+Then run:  phone status
+EOF
+    ;;
+
+  help|--help|-h|*)
+    cat <<'EOF'
+phone — Android <-> Mac file transfer over USB cable
+
+usage: phone <command> [args]
+
+  setup                          one-time phone setup instructions
+  status                         show connected phone
+
+  ls [dir]                       list files (default: /sdcard; relative paths are under /sdcard)
+  ls-r [dir]                     recursive listing
+  find <pattern> [dir]           search phone for files by name
+  space                          phone storage usage
+
+  pull <phone-path> [mac-dest]   copy phone -> Mac (dirs work too, timestamps kept)
+  push <mac-file> [phone-dest]   copy Mac -> phone (default dest: /sdcard/Download)
+
+  photos [n] [mac-dest]          grab n most recent camera photos/videos (default 10)
+  screenshots [n] [mac-dest]     grab n most recent screenshots (default 10)
+
+examples:
+  phone ls DCIM/Camera
+  phone pull DCIM/Camera/20260612_101530.jpg ~/Desktop/
+  phone pull Download ~/phone-downloads      # whole folder
+  phone push ~/Documents/report.pdf
+  phone find .pdf
+  phone photos 25
+EOF
+    ;;
+esac

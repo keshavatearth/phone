@@ -1,0 +1,11 @@
+.DS_Store
+
+# Local phone exports
+phone-photos/
+phone-screenshots/
+
+# Local credentials and key material
+.env
+.env.*
+*.pem
+*.key
